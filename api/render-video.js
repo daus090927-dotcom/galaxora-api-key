@@ -85,7 +85,7 @@ export default async function handler(req, res) {
     }
 
     // Polling hasil video setiap 3 detik (maksimal 51 detik)
-    for (let i = 0; i < 17; i++) {
+    for (let i = 0; i < 35; i++) {
       await new Promise((r) => setTimeout(r, 3000));
 
       const statusRes = await fetch(
@@ -126,9 +126,10 @@ export default async function handler(req, res) {
       }
 
       if (state === 'fail' || state === 'failed') {
-        return res.status(400).json({
-          error: taskInfo.failMsg || 'Render video gagal diproses oleh Kie.ai.',
-        });
+       return res.status(504).json({
+         error: 'Render Kie.ai masih dalam antrean (>105 detik). Silakan cek Logs Kie.ai atau coba ulang.',
+         taskId,
+       });
       }
     }
 
