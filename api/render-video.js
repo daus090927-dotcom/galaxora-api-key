@@ -1,90 +1,135 @@
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
-  if (req.method === 'OPTIONS') {
-    return res.status(200).end();
-  }
-
+  if (req.method === 'OPTIONS') return res.status(200).end();
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method tidak diizinkan. Gunakan POST.' });
   }
 
-  const falKey = process.env.FAL_KEY;
-  if (!falKey) {
-    return res.status(500).json({ error: 'FAL_KEY belum diatur di Vercel Environment Variables.' });
+  const { prompt, model = 'wan', aspectRatio = '9:16', userFalKey } = req.body || {};
+
+  if (!prompt || !prompt.trim()) {
+    return res.status(400).json({ error: 'Naskah prompt tidak boleh kosong.' });
+  }
+
+  // 1. Jalur BYOK (Jika pengguna mengisi API Key fal.ai pribadi di Opsi B)
+  if (userFalKey && userFalKey.trim().length > 10) {
+    try {
+      const falRes = await fetch('https://fal.run/fal-ai/wan/v2.1/text-to-video', {
+        method: 'POST',
+        headers: {
+          Authorization: `Key ${userFalKey.trim()}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ prompt: prompt.trim(), aspect_ratio: aspectRatio }),
+      });
+      const falData = await falRes.json();
+      if (falRes.ok && falData?.video?.url) {
+        const url = falData.video.url;
+        return res.status(200).json({
+          success: true,
+          provider: 'fal.ai (BYOK)',
+          videoUrl: url,
+          video_url: url,
+          url,
+        });
+      }
+    } catch (err) {
+      console.error('BYOK fal.ai gagal, lanjut ke Kie.ai:', err.message);
+    }
+  }
+
+  // 2. Jalur Server Utama: Kie.ai
+  const kieKey = process.env.KIE_API_KEY;
+  if (!kieKey) {
+    return res.status(500).json({ error: 'KIE_API_KEY belum terpasang di Environment Variables Vercel.' });
   }
 
   try {
-    const {
-      prompt,
-      negativePrompt,
-      aspectRatio = '16:9',
-      duration = '5 Detik',
-      model = 'wan-2.1',
-      imageUrl,
-    } = req.body || {};
+    const selectedModel = model.includes('kling')
+      ? 'kling/v1-6-standard-text-to-video'
+      : 'wan/v2-1-text-to-video';
 
-    if (!prompt || !prompt.trim()) {
-      return res.status(400).json({ error: 'Naskah adegan (prompt) tidak boleh kosong.' });
-    }
-
-    let targetUrl = imageUrl
-      ? 'https://fal.run/fal-ai/wan/v2.1/1.3b/image-to-video'
-      : 'https://fal.run/fal-ai/wan/v2.1/1.3b/text-to-video';
-
-    if (model === 'minimax-hailuo') {
-      targetUrl = imageUrl
-        ? 'https://fal.run/fal-ai/minimax/video-01/image-to-video'
-        : 'https://fal.run/fal-ai/minimax/video-01';
-    } else if (model === 'kling-1.6') {
-      targetUrl = imageUrl
-        ? 'https://fal.run/fal-ai/kling-video/v1.6/standard/image-to-video'
-        : 'https://fal.run/fal-ai/kling-video/v1.6/standard/text-to-video';
-    }
-
-    const payload = { prompt: prompt.trim() };
-
-    if (model === 'minimax-hailuo') {
-      payload.prompt_optimizer = true;
-    } else {
-      if (negativePrompt) payload.negative_prompt = negativePrompt;
-      payload.aspect_ratio = aspectRatio;
-    }
-
-    if (model === 'kling-1.6') {
-      payload.duration = duration === '10 Detik' ? '10' : '5';
-    }
-
-    if (imageUrl) {
-      payload.image_url = imageUrl;
-    }
-
-    const falRes = await fetch(targetUrl, {
+    const createRes = await fetch('https://api.kie.ai/api/v1/jobs/createTask', {
       method: 'POST',
       headers: {
-        Authorization: `Key ${falKey.trim()}`,
+        Authorization: `Bearer ${kieKey}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        model: selectedModel,
+        input: {
+          prompt: prompt.trim(),
+          aspect_ratio: aspectRatio,
+        },
+      }),
     });
 
-    const data = await falRes.json();
-    if (!falRes.ok || !data?.video?.url) {
-      return res.status(falRes.status || 502).json({
-        error: data?.detail || 'Server fal.ai gagal merender video MP4.',
+    const createData = await createRes.json();
+    const taskId = createData?.data?.taskId || createData?.taskId;
+
+    if (!createRes.ok || !taskId) {
+      return res.status(createRes.status || 400).json({
+        error: createData?.msg || createData?.message || 'Gagal membuat tugas render di Kie.ai.',
+        detail: createData,
       });
     }
 
-    return res.status(200).json({
-      ...data,
-      videoUrl: data.video.url,
-      url: data.video.url,
+    // Polling hasil video setiap 3 detik (maksimal 48 detik)
+    for (let i = 0; i < 16; i++) {
+      await new Promise((r) => setTimeout(r, 3000));
+
+      const statusRes = await fetch(
+        `https://api.kie.ai/api/v1/jobs/recordInfo?taskId=${encodeURIComponent(taskId)}`,
+        {
+          headers: { Authorization: `Bearer ${kieKey}` },
+        }
+      );
+      const statusData = await statusRes.json();
+      const taskInfo = statusData?.data || {};
+      const state = (taskInfo.state || taskInfo.status || '').toLowerCase();
+
+      if (state === 'success' || state === 'completed') {
+        let parsedResult = {};
+        try {
+          parsedResult =
+            typeof taskInfo.resultJson === 'string'
+              ? JSON.parse(taskInfo.resultJson)
+              : taskInfo.resultJson || {};
+        } catch (_) {}
+
+        const videoUrl =
+          parsedResult?.resultUrls?.[0] ||
+          parsedResult?.videoUrl ||
+          taskInfo?.videoUrl ||
+          taskInfo?.response?.resultUrls?.[0];
+
+        if (videoUrl) {
+          return res.status(200).json({
+            success: true,
+            provider: 'Kie.ai',
+            videoUrl,
+            video_url: videoUrl,
+            url: videoUrl,
+          });
+        }
+      }
+
+      if (state === 'fail' || state === 'failed') {
+        return res.status(400).json({
+          error: taskInfo.failMsg || 'Render video gagal diproses oleh Kie.ai.',
+        });
+      }
+    }
+
+    return res.status(504).json({
+      error: 'Render Kie.ai masih dalam antrean (>48 detik). Silakan coba tekan render ulang.',
     });
   } catch (err) {
     return res.status(500).json({
-      error: err?.message || 'Terjadi kesalahan internal pada server proxy Vercel.',
+      error: `Terjadi gangguan koneksi ke Kie.ai: ${err.message}`,
     });
   }
 }
