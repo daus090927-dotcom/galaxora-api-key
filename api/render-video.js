@@ -8,7 +8,12 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Method tidak diizinkan. Gunakan POST.' });
   }
 
-  const { prompt, model = 'wan', aspectRatio = '9:16', userFalKey } = req.body || {};
+  const {
+    prompt,
+    model = 'bytedance/seedance-2-mini',
+    aspectRatio = '9:16',
+    userFalKey,
+  } = req.body || {};
 
   if (!prompt || !prompt.trim()) {
     return res.status(400).json({ error: 'Naskah prompt tidak boleh kosong.' });
@@ -41,16 +46,14 @@ export default async function handler(req, res) {
     }
   }
 
-  // 2. Jalur Server Utama: Kie.ai
+  // 2. Jalur Server Utama: Kie.ai (ByteDance Seedance 2.0 Mini)
   const kieKey = process.env.KIE_API_KEY;
   if (!kieKey) {
     return res.status(500).json({ error: 'KIE_API_KEY belum terpasang di Environment Variables Vercel.' });
   }
 
   try {
-    const selectedModel = model.includes('kling')
-      ? 'kling/v1-6-standard-text-to-video'
-      : 'wan/v2-1-text-to-video';
+    const selectedModel = model && model.includes('/') ? model.trim() : 'bytedance/seedance-2-mini';
 
     const createRes = await fetch('https://api.kie.ai/api/v1/jobs/createTask', {
       method: 'POST',
@@ -63,6 +66,9 @@ export default async function handler(req, res) {
         input: {
           prompt: prompt.trim(),
           aspect_ratio: aspectRatio,
+          resolution: '480p',
+          duration: 5,
+          generate_audio: false,
         },
       }),
     });
@@ -73,12 +79,13 @@ export default async function handler(req, res) {
     if (!createRes.ok || !taskId) {
       return res.status(createRes.status || 400).json({
         error: createData?.msg || createData?.message || 'Gagal membuat tugas render di Kie.ai.',
+        usedModel: selectedModel,
         detail: createData,
       });
     }
 
-    // Polling hasil video setiap 3 detik (maksimal 48 detik)
-    for (let i = 0; i < 16; i++) {
+    // Polling hasil video setiap 3 detik (maksimal 51 detik)
+    for (let i = 0; i < 17; i++) {
       await new Promise((r) => setTimeout(r, 3000));
 
       const statusRes = await fetch(
@@ -110,6 +117,7 @@ export default async function handler(req, res) {
           return res.status(200).json({
             success: true,
             provider: 'Kie.ai',
+            model: selectedModel,
             videoUrl,
             video_url: videoUrl,
             url: videoUrl,
@@ -125,7 +133,7 @@ export default async function handler(req, res) {
     }
 
     return res.status(504).json({
-      error: 'Render Kie.ai masih dalam antrean (>48 detik). Silakan coba tekan render ulang.',
+      error: 'Render Kie.ai masih dalam antrean (>51 detik). Silakan coba tekan render ulang.',
     });
   } catch (err) {
     return res.status(500).json({
